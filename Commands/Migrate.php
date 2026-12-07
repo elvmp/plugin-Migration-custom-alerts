@@ -69,9 +69,11 @@ class Migrate extends ConsoleCommand
 
         $errors = array();
 
+        $request = new Request();
+        $request->skipArchives = (bool) $input->getOption('skip-archives');
         $migrationsProvider = new Provider();
         $skipPluginData = array_values(array_filter(array_map('trim', explode(',', (string) $input->getOption('skip-plugin-data')))));
-        $allMigrations = $migrationsProvider->getAllMigrations($input->getOption('skip-logs'), $input->getOption('skip-archives'), $skipPluginData);
+        $allMigrations = $migrationsProvider->getAllMigrations($input->getOption('skip-logs'), $request->skipArchives, $skipPluginData);
         foreach ($allMigrations as $migration) {
             $errors = array_merge($errors, $migration->validateStructure($targetDb));
             $migration->onLog(array($this, 'logMessage'));
@@ -84,7 +86,6 @@ class Migrate extends ConsoleCommand
             throw new \Exception('Please make sure both Matomo instances are on the same version and have the same plugins and plugin versions installed.');
         }
 
-        $request = new Request();
         $request->sourceIdSite = $idSite;
         $request->startDate = $this->getDateOption('start-date');
         $request->endDate = $this->getDateOption('end-date');
@@ -123,7 +124,7 @@ class Migrate extends ConsoleCommand
         $migrations->onLog(array($this, 'logMessage'));
         $migrations->migrate($allMigrations, $request, $targetDb);
 
-        if (($request->archivesNotCopiedReason !== null || $input->getOption('skip-archives')) && !$input->getOption('skip-logs')) {
+        if (($request->archivesNotCopiedReason !== null || $request->skipArchives) && !$input->getOption('skip-logs')) {
             [$firstDay, $lastDay] = $this->getDaysOfMigratedVisits($request, $targetDb);
             if ($firstDay !== null) {
                 $this->logMessage(sprintf(
@@ -140,7 +141,7 @@ class Migrate extends ConsoleCommand
                 $this->logMessage('Note: The reports were not copied and there are no source visits in the selected period to rebuild them. '
                     . 'Historical reports whose raw data was deleted cannot be merged into this destination.');
             }
-        } elseif ($request->hasDateRange() && !$input->getOption('skip-archives')) {
+        } elseif ($request->hasDateRange() && !$request->skipArchives) {
             $this->explainDateRangeReports($request, $targetDb);
         }
         return self::SUCCESS;
@@ -252,7 +253,7 @@ class Migrate extends ConsoleCommand
             return $warnings;
         }
 
-        if ($request->archivesNotCopiedReason !== null && !$this->getInput()->getOption('skip-archives')) {
+        if ($request->archivesNotCopiedReason !== null && !$request->skipArchives) {
             $warnings[] = 'Reports will not be copied because ' . $request->archivesNotCopiedReason . '.';
         }
 

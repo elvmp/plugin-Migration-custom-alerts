@@ -43,12 +43,14 @@ class CustomDimensionMigration extends BaseMigration
         if (empty($newIds)) {
             return [];
         }
-        return [sprintf(
-            'These custom dimensions get other IDs on the existing target site, as it has them with other IDs or uses their IDs for other dimensions: %s. '
-            . 'Reports will not be copied because they reference the source custom dimension IDs. '
-            . 'A website setting them by ID, eg with setCustomDimension(), needs to use these IDs when tracking into the target Matomo.',
+        $warning = sprintf(
+            'These custom dimensions get other IDs on the existing target site, as it has them with other IDs or uses their IDs for other dimensions: %s.',
             implode(', ', $newIds)
-        )];
+        );
+        if (!$request->skipArchives) {
+            $warning .= ' Reports will not be copied because they reference the source custom dimension IDs.';
+        }
+        return [$warning . ' A website setting them by ID, eg with setCustomDimension(), needs to use these IDs when tracking into the target Matomo.'];
     }
 
     /**

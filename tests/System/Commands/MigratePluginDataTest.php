@@ -278,8 +278,8 @@ class MigratePluginDataTest extends ConsoleCommandTestCase
         $this->assertStringContainsString('Migrated 0 rows of mtest_heatmap, 2 rows the existing site had already', $this->applicationTester->getDisplay());
     }
 
-    /** @dataProvider getConflictingReportImports */
-    public function test_existingReportWithDifferentSettingsDoesNotReceiveSourceArchives(bool $skipLogs, bool $dryRun, bool $noVisits = false): void
+    /** @return array{int, int} target site and report IDs */
+    private function createTargetWithConflictingReport(): array
     {
         $targetDb = self::$fixture->targetDb;
         $site = Db::fetchRow('SELECT * FROM site WHERE idsite = 1');
@@ -293,6 +293,42 @@ class MigratePluginDataTest extends ConsoleCommandTestCase
         $report['idsite'] = $idSite;
         $report['metrics'] = '[]';
         $idReport = $targetDb->insert('mtest_report', $report);
+        return [(int) $idSite, (int) $idReport];
+    }
+
+    /** @dataProvider getPluginArchiveWarningOptions */
+    public function test_warnsBeforeConfirmationWhenPluginSettingsCouldPreventCopyingReports(array $options, bool $expectWarning): void
+    {
+        [$idSite] = $this->createTargetWithConflictingReport();
+        $before = $this->getTargetRowCounts();
+        $this->applicationTester->setInputs(['no']);
+        $this->assertSame(0, $this->runCommand($options + ['--target-idsite' => $idSite], true), $this->applicationTester->getDisplay());
+        $output = preg_replace('/\s+/', ' ', $this->applicationTester->getDisplay());
+        $parts = explode('Are you sure you want to migrate', $output, 2);
+        $this->assertCount(2, $parts, $output);
+        $this->assertSame($expectWarning, str_contains($parts[0], 'If a plugin configuration reused on the target differs from the source, reports will not be copied.'), $parts[0]);
+        $this->assertSame($expectWarning && !empty($options['--skip-logs']), str_contains($parts[0], 'With --skip-logs, that conflict will stop the migration.'), $parts[0]);
+        $this->assertStringNotContainsString('Processing SiteMigration', $output);
+        $this->assertSame($before, $this->getTargetRowCounts());
+        $this->assertSame('2020-01-01 00:00:00', $this->fetchOne('SELECT ts_created FROM %ssite WHERE idsite = ' . $idSite));
+    }
+
+    public static function getPluginArchiveWarningOptions(): array
+    {
+        return [
+            'copying reports to an offline target' => [['--target-site-is-offline' => true], true],
+            'archives without raw data' => [['--target-site-is-offline' => true, '--skip-logs' => true], true],
+            'archives explicitly skipped' => [['--target-site-is-offline' => true, '--skip-archives' => true], false],
+            'plugin data excluded' => [['--target-site-is-offline' => true, '--skip-plugin-data' => 'all'], false],
+            'target not declared offline' => [[], false],
+        ];
+    }
+
+    /** @dataProvider getConflictingReportImports */
+    public function test_existingReportWithDifferentSettingsDoesNotReceiveSourceArchives(bool $skipLogs, bool $dryRun, bool $noVisits = false): void
+    {
+        $targetDb = self::$fixture->targetDb;
+        [$idSite, $idReport] = $this->createTargetWithConflictingReport();
         $targetDb->createArchiveTableIfNeeded('archive_numeric_2013_01');
         $before = $this->getTargetRowCounts();
         // Move rather than delete rows so the shared fixture can be restored in finally.
@@ -570,7 +606,7 @@ class MigratePluginDataTest extends ConsoleCommandTestCase
     /**
      * @param array<string, mixed> $options
      */
-    private function runCommand(array $options = []): int
+    private function runCommand(array $options = [], bool $interactive = false): int
     {
         $config = Db::getDatabaseConfig();
         return $this->applicationTester->run(array_merge([
@@ -582,8 +618,8 @@ class MigratePluginDataTest extends ConsoleCommandTestCase
             '--target-db-name' => $config['dbname'],
             '--target-db-port' => $config['port'] ?? '3306',
             '--target-db-prefix' => self::TARGET_PREFIX,
-            '--no-interaction' => true,
-        ], $options));
+            '--no-interaction' => !$interactive,
+        ], $options), ['interactive' => $interactive]);
     }
 
     public static function provideContainerConfigBeforeClass()

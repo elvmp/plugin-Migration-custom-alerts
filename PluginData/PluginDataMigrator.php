@@ -689,6 +689,16 @@ class PluginDataMigrator
         return !empty($this->getTablesOfPhase(self::PHASE_VISIT));
     }
 
+    public function hasReusableSiteConfiguration(): bool
+    {
+        foreach ($this->getTablesOfPhase(self::PHASE_SITE) as $table) {
+            if ($table->getIdentityColumns()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Copies the tables belonging to the site.
      *

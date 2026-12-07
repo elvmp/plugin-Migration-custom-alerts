@@ -35,6 +35,9 @@ class Request
     /** @var bool Whether the operator confirms destination tracking and archiving remain stopped throughout migration. */
     public $targetSiteIsOffline = false;
 
+    /** @var bool Whether the operator explicitly excluded archived reports. */
+    public $skipArchives = false;
+
     /**
      * Why the reports are not copied but need to be processed on the target, null if they are copied
      *

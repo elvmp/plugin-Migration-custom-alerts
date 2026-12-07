@@ -477,7 +477,7 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
     }
 
     /** @dataProvider getTargetIdsForArchiveWarnings */
-    public function test_offlineTargetExplainsRemappedReportIdsBeforeConfirmation(int $targetGoalId, int $targetDimensionId): void
+    public function test_offlineTargetExplainsRemappedReportIdsBeforeConfirmation(int $targetGoalId, int $targetDimensionId, bool $skipArchives): void
     {
         $idSite = $this->createTargetSite('Offline destination', 'UTC');
         $targetDb = self::$fixture->targetDb;
@@ -488,12 +488,18 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
         $before = $this->getTargetSiteCounts($idSite);
 
         $this->applicationTester->setInputs(['no']);
-        $this->assertSame(0, $this->runCommand(['--target-idsite' => $idSite, '--target-site-is-offline' => true], true));
+        $this->assertSame(0, $this->runCommand([
+            '--target-idsite' => $idSite, '--target-site-is-offline' => true, '--skip-archives' => $skipArchives,
+        ], true));
         $output = preg_replace('/\s+/', ' ', $this->applicationTester->getDisplay());
         $parts = explode('Are you sure you want to migrate', $output, 2);
         $this->assertCount(2, $parts, $output);
-        $this->assertSame($targetGoalId !== 1, str_contains($parts[0], 'Reports will not be copied because they reference the source goal IDs.'), $parts[0]);
-        $this->assertSame($targetDimensionId !== 1, str_contains($parts[0], 'Reports will not be copied because they reference the source custom dimension IDs.'), $parts[0]);
+        $this->assertSame($targetGoalId !== 1, str_contains($parts[0], sprintf('"%s" (ID 1 => %d)', $goal['name'], $targetGoalId)), $parts[0]);
+        $this->assertSame($targetDimensionId !== 1, str_contains($parts[0], sprintf('"%s" (ID 1 => %d)', $dimension['name'], $targetDimensionId)), $parts[0]);
+        $this->assertSame($targetGoalId !== 1, str_contains($parts[0], 'trackGoal()'), $parts[0]);
+        $this->assertSame($targetDimensionId !== 1, str_contains($parts[0], 'setCustomDimension()'), $parts[0]);
+        $this->assertSame($targetGoalId !== 1 && !$skipArchives, str_contains($parts[0], 'Reports will not be copied because they reference the source goal IDs.'), $parts[0]);
+        $this->assertSame($targetDimensionId !== 1 && !$skipArchives, str_contains($parts[0], 'Reports will not be copied because they reference the source custom dimension IDs.'), $parts[0]);
         $this->assertStringNotContainsString('Processing SiteMigration', $output);
         $this->assertSame($before, $this->getTargetSiteCounts($idSite));
     }
@@ -501,10 +507,14 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
     public static function getTargetIdsForArchiveWarnings(): array
     {
         return [
-            'goal remapped' => [10, 1],
-            'custom dimension remapped' => [1, 10],
-            'both remapped' => [10, 10],
-            'matching IDs' => [1, 1],
+            'goal remapped' => [10, 1, false],
+            'custom dimension remapped' => [1, 10, false],
+            'both remapped' => [10, 10, false],
+            'matching IDs' => [1, 1, false],
+            'goal remapped, archives skipped' => [10, 1, true],
+            'custom dimension remapped, archives skipped' => [1, 10, true],
+            'both remapped, archives skipped' => [10, 10, true],
+            'matching IDs, archives skipped' => [1, 1, true],
         ];
     }
 
