@@ -35,6 +35,9 @@ class Request
     /** @var bool Whether the operator confirms destination tracking and archiving remain stopped throughout migration. */
     public $targetSiteIsOffline = false;
 
+    /** @var bool Whether the operator explicitly excluded raw visit data. */
+    public $skipLogs = false;
+
     /** @var bool Whether the operator explicitly excluded archived reports. */
     public $skipArchives = false;
 
@@ -88,6 +91,15 @@ class Request
         $this->idMaps = new IdMaps();
     }
 
+    public function getArchiveConflictWarning(string $reason): string
+    {
+        $message = 'Reports will not be copied because ' . $reason . '.';
+        if ($this->skipLogs) {
+            $message .= ' With --skip-logs, this conflict will stop the migration.';
+        }
+        return $message;
+    }
+
     public function hasDateRange(): bool
     {
         return $this->startDate !== null || $this->endDate !== null;
@@ -99,8 +111,13 @@ class Request
     public function getUtcDateTimeRange(): array
     {
         $timezone = Site::getTimezoneFor($this->sourceIdSite);
-        $start = $this->startDate === null ? '1991-08-06 00:00:00' : Date::factory($this->startDate)->setTimezone($timezone)->getDateStartUTC();
-        $end = $this->endDate === null ? '2999-12-31 23:59:59' : Date::factory($this->endDate)->setTimezone($timezone)->getDateEndUTC();
+        // Use the full SQL DATETIME range for an omitted bound, including UTC instants before the first local website day.
+        $start = $this->startDate === null
+            ? '1000-01-01 00:00:00'
+            : Date::factory($this->startDate)->setTimezone($timezone)->getStartOfDay()->toString(Date::DATE_TIME_FORMAT);
+        $end = $this->endDate === null
+            ? '9999-12-31 23:59:59'
+            : Date::factory($this->endDate)->setTimezone($timezone)->getEndOfDay()->toString(Date::DATE_TIME_FORMAT);
         return [$start, $end];
     }
 }

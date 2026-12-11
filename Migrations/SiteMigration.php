@@ -61,10 +61,8 @@ class SiteMigration extends BaseMigration
             $bind = array_merge($bind, $request->getUtcDateTimeRange());
         }
         $firstAction = Db::fetchOne('SELECT MIN(visit_first_action_time) FROM ' . Common::prefixTable('log_visit') . ' WHERE idsite = ?' . $dateCondition, $bind);
-        $targetCreated = $targetDb->fetchOne('SELECT ts_created FROM ' . $targetDb->quoteTable('site') . ' WHERE idsite = ?', array($request->targetIdSite));
-        if ($firstAction && (!$targetCreated || $firstAction < $targetCreated)) {
-            $targetDb->update('site', array('ts_created' => $firstAction), array('idsite' => $request->targetIdSite));
-            $this->log(sprintf('Changed the creation date of the target site to %s to include migrated history', $firstAction));
+        if ($firstAction) {
+            $this->backdateTargetSite($request, $targetDb, $firstAction);
         }
     }
 }

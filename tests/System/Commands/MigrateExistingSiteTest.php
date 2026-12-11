@@ -46,6 +46,16 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
         return self::$fixture->targetDb->insert('site', $row);
     }
 
+    private function createTargetSiteWithVisit(): int
+    {
+        $idSite = $this->createTargetSite('Live site', 'UTC');
+        $visit = Db::fetchRow('SELECT * FROM log_visit WHERE idsite = 1 LIMIT 1');
+        unset($visit['idvisit']);
+        $visit['idsite'] = $idSite;
+        self::$fixture->targetDb->insert('log_visit', $visit);
+        return $idSite;
+    }
+
     private function getTargetSiteCounts(int $idSite): array
     {
         $targetDb = self::$fixture->targetDb;
@@ -327,6 +337,69 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
         $this->assertStringContainsString('Without the raw data, reports of periods only partly in the date range cannot be rebuilt on the target.', $output);
     }
 
+    public function test_runMigration_dateRange_completesWithAggregatePeriodsDisabledForTheSourceApi()
+    {
+        $idSite = $this->createTargetSite('Offline destination', 'UTC');
+        $config = Config::getInstance();
+        $enabledPeriods = $config->General['enabled_periods_API'];
+        $config->General['enabled_periods_API'] = 'day';
+        try {
+            $result = $this->runCommand([
+                '--target-idsite' => $idSite, '--target-site-is-offline' => true,
+                '--start-date' => '1991-08-06', '--end-date' => '2013-01-23',
+            ]);
+        } finally {
+            $config->General['enabled_periods_API'] = $enabledPeriods;
+        }
+
+        $output = $this->applicationTester->getDisplay();
+        $this->assertSame(0, $result, $output);
+        $this->assertSame(2, $this->getTargetSiteCounts($idSite)['visits']);
+        $this->assertStringContainsString('Matomo can fail to invalidate 1991 reports', $output);
+        $this->assertStringNotContainsString('--dates=1991-08-06', $output);
+        $this->assertStringContainsString('core:invalidate-report-data --sites=' . $idSite . ' --dates=2013-01-23 --periods=week,month,year', $output);
+    }
+
+    public function test_firstLocalVisitDayMayStartOnThePreviousUtcDay(): void
+    {
+        FakeAccess::clearAccess(true);
+        $sourceId = MigrationFixture::createWebsite('2000-01-01 00:00:00', 0, 'First local day', false, 1, null, null, 'Asia/Tokyo');
+        $visit = Db::fetchRow('SELECT * FROM log_visit WHERE idsite = 1 LIMIT 1');
+        unset($visit['idvisit']);
+        $visit['idsite'] = $sourceId;
+        $visit['visit_first_action_time'] = '1991-08-05 15:05:00';
+        $visit['visit_last_action_time'] = '1991-08-05 15:10:00';
+        Db::get()->insert('log_visit', $visit);
+
+        foreach ([['--start-date' => '1991-08-06'], []] as $startOption) {
+            $targetId = $this->createTargetSite('Destination', 'Asia/Tokyo');
+            $result = $this->runCommand($startOption + [
+                '--source-idsite' => $sourceId, '--target-idsite' => $targetId,
+                '--skip-archives' => true, '--end-date' => '1991-08-06',
+            ]);
+            $output = $this->applicationTester->getDisplay();
+            $this->assertSame(0, $result, $output);
+            $this->assertSame(1, $this->getTargetSiteCounts($targetId)['visits']);
+            $targetDb = self::$fixture->targetDb;
+            $this->assertSame($visit['visit_first_action_time'], $targetDb->fetchOne(
+                'SELECT visit_first_action_time FROM ' . $targetDb->quoteTable('log_visit') . ' WHERE idsite = ?',
+                [$targetId]
+            ));
+            $site = $targetDb->fetchRow('SELECT * FROM ' . $targetDb->quoteTable('site') . ' WHERE idsite = ?', [$targetId]);
+            Site::setSiteFromArray($targetId, $site);
+            try {
+                $created = Access::doAsSuperUser(static function () use ($targetId) {
+                    return (new Site($targetId))->getCreationDate()->getDatetime();
+                });
+                $this->assertSame('1991-08-06 00:00:00', $created);
+            } finally {
+                Site::clearCache();
+            }
+            $this->assertStringContainsString('Matomo can fail to invalidate 1991 reports', $output);
+            $this->assertStringNotContainsString('core:invalidate-report-data', $output);
+        }
+    }
+
     /** @dataProvider getInvalidDateRanges */
     public function test_runMigration_dateRange_failsWhenInvalid($options, $expectedError)
     {
@@ -341,6 +414,8 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
             [['--start-date' => '23.01.2013'], 'The --start-date must be a date like 2024-01-31.'],
             [['--end-date' => '2013-13-45'], 'The --end-date must be a date like 2024-01-31.'],
             [['--end-date' => '2013-02-30'], 'The --end-date must be a date like 2024-01-31.'],
+            [['--start-date' => '1991-08-05'], 'The --start-date must be on or after 1991-08-06.'],
+            [['--end-date' => '1991-08-05'], 'The --end-date must be on or after 1991-08-06.'],
             [['--start-date' => '2013-02-01', '--end-date' => '2013-01-01'], 'The --start-date must not be after the --end-date.'],
         ];
     }
@@ -477,7 +552,7 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
     }
 
     /** @dataProvider getTargetIdsForArchiveWarnings */
-    public function test_offlineTargetExplainsRemappedReportIdsBeforeConfirmation(int $targetGoalId, int $targetDimensionId, bool $skipArchives): void
+    public function test_offlineTargetExplainsRemappedReportIdsBeforeConfirmation(int $targetGoalId, int $targetDimensionId, bool $skipArchives, bool $skipLogs = false): void
     {
         $idSite = $this->createTargetSite('Offline destination', 'UTC');
         $targetDb = self::$fixture->targetDb;
@@ -489,13 +564,18 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
 
         $this->applicationTester->setInputs(['no']);
         $this->assertSame(0, $this->runCommand([
-            '--target-idsite' => $idSite, '--target-site-is-offline' => true, '--skip-archives' => $skipArchives,
+            '--target-idsite' => $idSite, '--target-site-is-offline' => true, '--skip-archives' => $skipArchives, '--skip-logs' => $skipLogs,
         ], true));
         $output = preg_replace('/\s+/', ' ', $this->applicationTester->getDisplay());
         $parts = explode('Are you sure you want to migrate', $output, 2);
         $this->assertCount(2, $parts, $output);
         $this->assertSame($targetGoalId !== 1, str_contains($parts[0], sprintf('"%s" (ID 1 => %d)', $goal['name'], $targetGoalId)), $parts[0]);
         $this->assertSame($targetDimensionId !== 1, str_contains($parts[0], sprintf('"%s" (ID 1 => %d)', $dimension['name'], $targetDimensionId)), $parts[0]);
+        $this->assertSame(
+            $skipLogs && !$skipArchives && ($targetGoalId !== 1 || $targetDimensionId !== 1),
+            str_contains($parts[0], 'With --skip-logs, this conflict will stop the migration.'),
+            $parts[0]
+        );
         $this->assertSame($targetGoalId !== 1, str_contains($parts[0], 'trackGoal()'), $parts[0]);
         $this->assertSame($targetDimensionId !== 1, str_contains($parts[0], 'setCustomDimension()'), $parts[0]);
         $this->assertSame($targetGoalId !== 1 && !$skipArchives, str_contains($parts[0], 'Reports will not be copied because they reference the source goal IDs.'), $parts[0]);
@@ -507,6 +587,10 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
     public static function getTargetIdsForArchiveWarnings(): array
     {
         return [
+            'archive-only, goal remapped' => [10, 1, false, true],
+            'archive-only, dimension remapped' => [1, 10, false, true],
+            'archive-only, matching IDs' => [1, 1, false, true],
+            'configuration-only, both remapped' => [10, 10, true, true],
             'goal remapped' => [10, 1, false],
             'custom dimension remapped' => [1, 10, false],
             'both remapped' => [10, 10, false],
@@ -796,18 +880,24 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
 
     public function test_archivesOnlyIntoPopulatedSiteFailsBeforeCopying(): void
     {
-        $targetDb = self::$fixture->targetDb;
-        $idSite = $this->createTargetSite('Live site', 'UTC');
-        $visit = Db::fetchRow('SELECT * FROM log_visit WHERE idsite = 1 LIMIT 1');
-        unset($visit['idvisit']);
-        $visit['idsite'] = $idSite;
-        $targetDb->insert('log_visit', $visit);
+        $idSite = $this->createTargetSiteWithVisit();
         $before = $this->getTargetSiteCounts($idSite);
-        $this->assertSame(1, $this->runCommand(['--target-idsite' => $idSite, '--skip-logs' => true]));
+        $this->applicationTester->setInputs(['yes']);
+        $this->assertSame(1, $this->runCommand(['--target-idsite' => $idSite, '--skip-logs' => true], true));
         $output = preg_replace('/\s+/', ' ', $this->applicationTester->getDisplay());
-        $this->assertStringContainsString('Archived reports cannot be copied', $output);
+        $parts = explode('Are you sure you want to migrate', $output, 2);
+        $this->assertCount(2, $parts, $output);
+        $this->assertStringContainsString('the target site has data already', $parts[0]);
+        $this->assertStringContainsString('With --skip-logs, this conflict will stop the migration.', $parts[0]);
+        $this->assertStringContainsString('Archived reports cannot be copied', $parts[1]);
         $this->assertSame($before, $this->getTargetSiteCounts($idSite));
-        $this->assertSame(0, $this->runCommand(['--target-idsite' => $idSite, '--skip-logs' => true, '--skip-archives' => true]));
+    }
+
+    public function test_configurationOnlyIntoPopulatedSitePreservesVisits(): void
+    {
+        $idSite = $this->createTargetSiteWithVisit();
+        $result = $this->runCommand(['--target-idsite' => $idSite, '--skip-logs' => true, '--skip-archives' => true]);
+        $this->assertSame(0, $result, $this->applicationTester->getDisplay());
         $this->assertSame(1, $this->getTargetSiteCounts($idSite)['visits']);
     }
 
@@ -842,6 +932,10 @@ class MigrateExistingSiteTest extends ConsoleCommandTestCase
     public static function getWebsiteCalendarRanges(): array
     {
         return [
+            'partial week crossing into the first full year' => [
+                'UTC', '1991-12-31', '1992-01-05', ['1991-12-31 00:00:00', '1992-01-05 23:59:59'],
+                [['1992-01-01', 'week'], ['1992-01-05', 'month,year']],
+            ],
             'west of UTC complete week' => ['America/New_York', '2024-01-01', '2024-01-07', ['2024-01-01 05:00:00', '2024-01-08 04:59:59'], [['2024-01-07', 'month,year']]],
             'east of UTC complete week' => ['Pacific/Auckland', '2024-01-01', '2024-01-07', ['2023-12-31 11:00:00', '2024-01-07 10:59:59'], [['2024-01-07', 'month,year']]],
             'US spring 23 hour day' => ['America/New_York', '2024-03-10', '2024-03-10', ['2024-03-10 05:00:00', '2024-03-11 03:59:59'], [['2024-03-10', 'week,month,year']]],

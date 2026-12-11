@@ -10,6 +10,7 @@
 namespace Piwik\Plugins\Migration\Migrations;
 
 use Piwik\Common;
+use Piwik\Date;
 use Piwik\Db;
 use Piwik\DbHelper;
 use Piwik\Plugins\Migration\TargetDb;
@@ -38,6 +39,17 @@ abstract class BaseMigration
      */
     public function prepare(Request $request, TargetDb $targetDb): void
     {
+    }
+
+    protected function backdateTargetSite(Request $request, TargetDb $targetDb, string $firstDate): void
+    {
+        // Site::getCreationDate() validates the stored UTC timestamp even for sites east of UTC.
+        $firstDate = max($firstDate, gmdate(Date::DATE_TIME_FORMAT, Date::FIRST_WEBSITE_TIMESTAMP));
+        $targetCreated = $targetDb->fetchOne('SELECT ts_created FROM ' . $targetDb->quoteTable('site') . ' WHERE idsite = ?', [$request->targetIdSite]);
+        if (!$targetCreated || $firstDate < $targetCreated) {
+            $targetDb->update('site', ['ts_created' => $firstDate], ['idsite' => $request->targetIdSite]);
+            $this->log(sprintf('Changed the creation date of the target site to %s to include migrated history', $firstDate));
+        }
     }
 
     protected function migrateEntities(Request $request, TargetDb $targetDb, $tableUnprefixed, $entityName, $unsetId = null, $idSiteColumnName = 'idsite')

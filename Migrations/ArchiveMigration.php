@@ -177,10 +177,8 @@ class ArchiveMigration extends BaseMigration
         $sourceCreated = Db::fetchOne('SELECT ts_created FROM ' . $sourceDb->quoteIdentifier([Common::prefixTable('site')]) . ' WHERE idsite = ?', [$request->sourceIdSite]);
         [$start, $end] = $request->getUtcDateTimeRange();
         $archiveStart = max($sourceCreated, $start);
-        $targetCreated = $targetDb->fetchOne('SELECT ts_created FROM ' . $targetDb->quoteTable('site') . ' WHERE idsite = ?', [$request->targetIdSite]);
-        if ($archiveStart <= $end && (!$targetCreated || $archiveStart < $targetCreated)) {
-            $targetDb->update('site', ['ts_created' => $archiveStart], ['idsite' => $request->targetIdSite]);
-            $this->log(sprintf('Changed the creation date of the target site to %s to include migrated history', $archiveStart));
+        if ($archiveStart <= $end) {
+            $this->backdateTargetSite($request, $targetDb, $archiveStart);
         }
     }
 

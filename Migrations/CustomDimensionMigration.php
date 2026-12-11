@@ -48,7 +48,7 @@ class CustomDimensionMigration extends BaseMigration
             implode(', ', $newIds)
         );
         if (!$request->skipArchives) {
-            $warning .= ' Reports will not be copied because they reference the source custom dimension IDs.';
+            $warning .= ' ' . $request->getArchiveConflictWarning('they reference the source custom dimension IDs');
         }
         return [$warning . ' A website setting them by ID, eg with setCustomDimension(), needs to use these IDs when tracking into the target Matomo.'];
     }

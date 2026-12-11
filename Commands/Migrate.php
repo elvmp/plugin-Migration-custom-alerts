@@ -11,7 +11,6 @@ namespace Piwik\Plugins\Migration\Commands;
 
 use Piwik\Date;
 use Piwik\Db;
-use Piwik\Period\Factory as PeriodFactory;
 use Piwik\Plugin\ConsoleCommand;
 use Piwik\Plugins\Migration\Migrations;
 use Piwik\Plugins\Migration\Migrations\Provider;
@@ -21,6 +20,9 @@ use Piwik\Site;
 
 class Migrate extends ConsoleCommand
 {
+    // A 1991 invalidation can build the annual parent starting before Matomo's first supported date.
+    private const FIRST_FULL_REPORT_YEAR = '1992-01-01';
+
     protected function configure()
     {
         $this->setName('migration:measurable');
@@ -70,10 +72,11 @@ class Migrate extends ConsoleCommand
         $errors = array();
 
         $request = new Request();
+        $request->skipLogs = (bool) $input->getOption('skip-logs');
         $request->skipArchives = (bool) $input->getOption('skip-archives');
         $migrationsProvider = new Provider();
         $skipPluginData = array_values(array_filter(array_map('trim', explode(',', (string) $input->getOption('skip-plugin-data')))));
-        $allMigrations = $migrationsProvider->getAllMigrations($input->getOption('skip-logs'), $request->skipArchives, $skipPluginData);
+        $allMigrations = $migrationsProvider->getAllMigrations($request->skipLogs, $request->skipArchives, $skipPluginData);
         foreach ($allMigrations as $migration) {
             $errors = array_merge($errors, $migration->validateStructure($targetDb));
             $migration->onLog(array($this, 'logMessage'));
@@ -124,9 +127,16 @@ class Migrate extends ConsoleCommand
         $migrations->onLog(array($this, 'logMessage'));
         $migrations->migrate($allMigrations, $request, $targetDb);
 
-        if (($request->archivesNotCopiedReason !== null || $request->skipArchives) && !$input->getOption('skip-logs')) {
+        if (($request->archivesNotCopiedReason !== null || $request->skipArchives) && !$request->skipLogs) {
             [$firstDay, $lastDay] = $this->getDaysOfMigratedVisits($request, $targetDb);
-            if ($firstDay !== null) {
+            if ($firstDay === null) {
+                $this->logMessage('Note: The reports were not copied and there are no source visits in the selected period to rebuild them. '
+                    . 'Historical reports whose raw data was deleted cannot be merged into this destination.');
+            } elseif ($firstDay < self::FIRST_FULL_REPORT_YEAR) {
+                $this->explainFirstReportYear();
+                $firstDay = self::FIRST_FULL_REPORT_YEAR;
+            }
+            if ($firstDay !== null && $firstDay <= $lastDay) {
                 $this->logMessage(sprintf(
                     'Note: The reports were not copied. To process the reports of the migrated visits on the target Matomo, execute there '
                     . '"./console core:invalidate-report-data --sites=%s --dates=%s,%s" and "./console core:archive". '
@@ -137,9 +147,6 @@ class Migrate extends ConsoleCommand
                     $lastDay
                 ));
                 $this->explainRetentionLimit(false);
-            } else {
-                $this->logMessage('Note: The reports were not copied and there are no source visits in the selected period to rebuild them. '
-                    . 'Historical reports whose raw data was deleted cannot be merged into this destination.');
             }
         } elseif ($request->hasDateRange() && !$request->skipArchives) {
             $this->explainDateRangeReports($request, $targetDb);
@@ -254,7 +261,7 @@ class Migrate extends ConsoleCommand
         }
 
         if ($request->archivesNotCopiedReason !== null && !$request->skipArchives) {
-            $warnings[] = 'Reports will not be copied because ' . $request->archivesNotCopiedReason . '.';
+            $warnings[] = $request->getArchiveConflictWarning($request->archivesNotCopiedReason);
         }
 
         $sourceSite = Db::fetchRow('SELECT * FROM `' . \Piwik\Common::prefixTable('site') . '` WHERE idsite = ?', [$request->sourceIdSite]);
@@ -316,10 +323,11 @@ class Migrate extends ConsoleCommand
         $timezone = $this->getInput()->getOption('dry-run') && !$request->isExistingTargetSite
             ? Site::getTimezoneFor($request->sourceIdSite)
             : $targetDb->fetchOne('SELECT timezone FROM ' . $targetDb->quoteTable('site') . ' WHERE idsite = ?', [$request->targetIdSite]);
-        // factory() with a timezone converts the UTC time to this timezone
+        // A visit on the first supported website day can still have a UTC timestamp on the previous day.
+        // Convert the stored UTC instants without applying the calendar-date limit to them.
         return [
-            Date::factory($range['first'], $timezone)->toString(),
-            Date::factory($range['last'], $timezone)->toString(),
+            gmdate('Y-m-d', Date::adjustForTimezone(strtotime($range['first'] . ' UTC'), $timezone)),
+            gmdate('Y-m-d', Date::adjustForTimezone(strtotime($range['last'] . ' UTC'), $timezone)),
         ];
     }
 
@@ -331,6 +339,10 @@ class Migrate extends ConsoleCommand
         }
         if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', (string) $value, $parts) || !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
             throw new \Exception(sprintf('The --%s must be a date like 2024-01-31.', $name));
+        }
+        $firstDate = gmdate('Y-m-d', Date::FIRST_WEBSITE_TIMESTAMP);
+        if ($value < $firstDate) {
+            throw new \Exception(sprintf('The --%s must be on or after %s.', $name, $firstDate));
         }
         return (string) $value;
     }
@@ -351,9 +363,6 @@ class Migrate extends ConsoleCommand
             return;
         }
 
-        // These options are validated website calendar dates, not UTC instants. Pass the strings to the
-        // period factory: a timezone-adjusted Date can cross a day boundary inside period generation.
-        $timezone = Site::getTimezoneFor($request->sourceIdSite);
         $earlierDay = null;
         $beforeStart = null;
         if ($request->startDate !== null) {
@@ -361,41 +370,51 @@ class Migrate extends ConsoleCommand
             if ($firstDay !== null && $firstDay < $request->startDate) {
                 $earlierDay = $firstDay;
                 $beforeStart = Date::factory($request->startDate, 'UTC')->subDay(1)->toString();
-                // Whole visits are copied, including actions before the range. Rebuild only the earlier daily
-                // reports, as invalidating copied days could discard reports whose raw data has been deleted.
-                $this->logMessage(sprintf(
-                    'Note: Migrated visits have actions before --start-date. To process their daily reports on the target Matomo, execute there '
-                    . '"./console core:invalidate-report-data --sites=%s --dates=%s,%s --periods=day" and "./console core:archive".',
-                    $this->getSiteIdForRebuildCommand($request),
-                    $firstDay,
-                    $beforeStart
-                ));
             }
+        }
+
+        foreach ([$request->startDate, $request->endDate, $earlierDay] as $day) {
+            if ($day !== null && $day < self::FIRST_FULL_REPORT_YEAR) {
+                $this->explainFirstReportYear();
+                break;
+            }
+        }
+
+        // Whole visits can include earlier days. Rebuild only those days, preserving the copied daily reports.
+        if ($earlierDay !== null && $beforeStart >= self::FIRST_FULL_REPORT_YEAR) {
+            $this->logMessage(sprintf(
+                'Note: Migrated visits have actions before --start-date. To process their daily reports on the target Matomo, execute there '
+                . '"./console core:invalidate-report-data --sites=%s --dates=%s,%s --periods=day" and "./console core:archive".',
+                $this->getSiteIdForRebuildCommand($request),
+                max($earlierDay, self::FIRST_FULL_REPORT_YEAR),
+                $beforeStart
+            ));
         }
 
         // Invalidate only excluded periods. A range covering the entire import would also invalidate complete
         // copied months and years, whose raw data may have been purged on the source.
         $periodsByDates = [];
-        if ($earlierDay !== null) {
-            $periodsByDates[$earlierDay . ',' . $beforeStart] = ['week', 'month', 'year'];
-        }
+        $startBounds = $request->startDate !== null && $earlierDay === null ? $this->getCalendarPeriodBounds($request->startDate) : [];
+        $endBounds = $request->endDate !== null ? $this->getCalendarPeriodBounds($request->endDate) : [];
         foreach (['week', 'month', 'year'] as $label) {
             $partialPeriods = [];
-            if ($request->startDate !== null && $earlierDay === null) {
-                $start = PeriodFactory::build($label, $request->startDate, $timezone)->getDateStart()->toString();
-                if ($start < $request->startDate) {
-                    $partialPeriods[$start] = $request->startDate;
-                }
+            if ($earlierDay !== null) {
+                $partialPeriods[] = $earlierDay . ',' . $beforeStart;
             }
-            if ($request->endDate !== null) {
-                $period = PeriodFactory::build($label, $request->endDate, $timezone);
-                $start = $period->getDateStart()->toString();
-                if ($period->getDateEnd()->toString() > $request->endDate && ($beforeStart === null || $start > $beforeStart)) {
+            if ($startBounds && $startBounds[$label][0] !== $request->startDate) {
+                $partialPeriods[$startBounds[$label][0]] = $request->startDate;
+            }
+            if ($endBounds) {
+                [$start, $end] = $endBounds[$label];
+                if ($end !== $request->endDate && ($beforeStart === null || $start > $beforeStart)) {
                     $partialPeriods[$start] = $request->endDate;
                 }
             }
             foreach ($partialPeriods as $date) {
-                $periodsByDates[$date][] = $label;
+                $dates = $this->getDatesForRebuild($date, $label);
+                if ($dates !== null) {
+                    $periodsByDates[$dates][] = $label;
+                }
             }
         }
         foreach ($periodsByDates as $dates => $periods) {
@@ -408,13 +427,52 @@ class Migrate extends ConsoleCommand
                 implode(',', $periods)
             ));
         }
-        if ($earlierDay !== null || $periodsByDates !== []) {
+        if ($periodsByDates !== []) {
             $this->explainRetentionLimit(true);
         }
     }
 
+    /** @return array<string, array{string, string}> */
+    private function getCalendarPeriodBounds(string $date): array
+    {
+        // The source API's enabled periods do not govern rebuilding on the destination. Work with
+        // the website's calendar dates directly, including periods that start before Matomo's first supported date.
+        $day = new \DateTimeImmutable($date, new \DateTimeZone('UTC'));
+        return [
+            'week' => [$day->modify('monday this week')->format('Y-m-d'), $day->modify('sunday this week')->format('Y-m-d')],
+            'month' => [$day->format('Y-m-01'), $day->format('Y-m-t')],
+            'year' => [$day->format('Y-01-01'), $day->format('Y-12-31')],
+        ];
+    }
+
+    private function getDatesForRebuild(string $dates, string $period): ?string
+    {
+        if ($dates >= self::FIRST_FULL_REPORT_YEAR) {
+            return $dates;
+        }
+        $bounds = explode(',', $dates);
+        $lastDay = end($bounds);
+        if ($lastDay >= self::FIRST_FULL_REPORT_YEAR) {
+            return self::FIRST_FULL_REPORT_YEAR . ',' . $lastDay;
+        }
+
+        // The last week of 1991 also contains January 1. Core can invalidate that week on its own.
+        if ($period === 'week' && $this->getCalendarPeriodBounds($lastDay)['week'][1] >= self::FIRST_FULL_REPORT_YEAR) {
+            return self::FIRST_FULL_REPORT_YEAR;
+        }
+        return null;
+    }
+
+    private function explainFirstReportYear(): void
+    {
+        $this->logMessage('Note: Matomo can fail to invalidate 1991 reports because their annual parent starts before 1991-08-06. '
+            . 'Keep any copied reports for this year. Rebuild commands cover dates from 1992-01-01 onward.');
+    }
+
     private function explainRetentionLimit(bool $hasCopiedReports): void
     {
+        $this->logMessage('Note: If the destination restricts API periods, use --periods with only the destination-enabled periods '
+            . 'among those selected for invalidation. Skip a command if none are enabled.');
         $this->logMessage('Note: Run the invalidation commands with -v to see dates skipped by the destination raw-data retention limit. '
             . 'If required dates are skipped, first verify that the destination retains the raw data needed to rebuild them'
             . ($hasCopiedReports ? ', or complete copied subperiod reports for the excluded aggregate periods' : ' from both instances')

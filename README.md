@@ -141,7 +141,9 @@ or reports.
 
 ### Selecting dates
 
-`--start-date` and `--end-date` accept inclusive calendar dates in `YYYY-MM-DD` format. Either bound may be omitted.
+`--start-date` and `--end-date` accept inclusive calendar dates on or after `1991-08-06` in `YYYY-MM-DD` format. Either bound may be omitted.
+Matomo 6 can fail to invalidate 1991 reports when it builds the annual parent beginning before August 6. Keep any copied
+1991 reports. The suggested rebuild commands start with 1992 and cover a partial week spanning New Year if needed.
 Dateless property data, such as Bing's current crawl errors stored under `0000-00-00`, is copied with either or both
 bounds. Existing destination property rows with the same key are preserved.
 For example, add `--target-idsite=7 --end-date=2024-12-31` to import historical data before tracking began on the
@@ -159,7 +161,8 @@ copied subperiod reports; they cannot recover history outside the imported range
 cannot be rebuilt from this import.
 Retention settings can also skip excluded weeks, months and years. Use `-v` to inspect the skipped dates and add
 `--ignore-log-deletion-limit` only after checking that the retained raw data or copied subperiod reports needed to
-build those periods are available. Keep the printed `--periods` selection so complete copied periods stay intact.
+build those periods are available. If the destination restricts API periods, remove disabled periods from the suggested selection. Skip a command if
+none of its periods are enabled. Adding periods can invalidate complete copied reports.
 
 ### Custom alerts
 
